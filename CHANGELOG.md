@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- On macOS 26+, the fonts, sizes and colors of the template's title, subtitle, heading and body styles are applied. They are read from the template file, because Pages offers scripts no access to paragraph styles.
+- The standard pipeline is used again if a later version of Pages offers paragraph styles to scripts.
+
+### Changed
+- On macOS 26+, `--strict` fails if the template's styles cannot be read.
+
+### Fixed
+- Pages is found by its bundle identifier, so editions with another file name work.
+- Distribution packages and the Homebrew formula include the scripts that macOS 26+ needs.
+- `--json-summary -` no longer has the HTML writer's message mixed into its output on macOS 26+.
+
 ## [1.4.0] - 2025-12-27
 
 ### Added
