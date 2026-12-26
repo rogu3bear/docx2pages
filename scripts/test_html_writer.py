@@ -331,6 +331,14 @@ class TestNumberedLists(TestHtmlWriterBase):
 class TestTables(TestHtmlWriterBase):
     """Tests for table blocks."""
 
+    def test_table_width_survives_rtf_import(self):
+        # textutil gives unbounded tables just the glyph width, even where Pages
+        # also needs room for cell padding. Provide a printable six-inch width.
+        html = self.convert_blocks_to_html([{
+            "type": "table", "rows": [["Header", "Supported"], ["List", "Yes"]]
+        }])
+        self.assertIn('table { border-collapse: collapse; width: 432px; }', html)
+
     def test_simple_table(self):
         """Simple table should generate table element with tr and td."""
         blocks = [{

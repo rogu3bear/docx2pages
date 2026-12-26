@@ -30,6 +30,9 @@ class Docx2pages < Formula
     # Install the required scripts
     libexec.install "scripts/parse_docx.py"
     libexec.install "scripts/pages_writer.js"
+    libexec.install "scripts/html_writer.py"
+    libexec.install "scripts/template_styles.py"
+    libexec.install "scripts/html_to_pages.js"
 
     # Create a wrapper script that sets the scripts directory
     (bin/"docx2pages").write <<~EOS

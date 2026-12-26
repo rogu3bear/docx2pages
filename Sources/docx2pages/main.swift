@@ -1,5 +1,6 @@
-import Foundation
+import AppKit
 import ArgumentParser
+import Foundation
 
 @main
 struct Docx2Pages: ParsableCommand {
@@ -7,13 +8,11 @@ struct Docx2Pages: ParsableCommand {
 
     static let configuration = CommandConfiguration(
         commandName: "docx2pages",
-        abstract: "Convert DOCX files to Pages documents using a template's native styles.",
+        abstract: "Convert DOCX files to Pages documents using a template.",
         discussion: """
-            This tool parses a DOCX file to extract document structure (headings, paragraphs,
-            lists, tables) and creates a new Pages document from a template, applying the
-            template's paragraph styles to preserve visual consistency.
-
-            The output document uses only the template's styles - no Word style pollution.
+            Convert headings, paragraphs, lists and tables. On macOS 26 and later,
+            the HTML pipeline applies supported template fonts, sizes and colors.
+            It cannot attach named paragraph styles or reproduce page layout.
             """,
         version: version
     )
@@ -69,7 +68,7 @@ struct Docx2Pages: ParsableCommand {
     // Lock file descriptor for concurrency safety
     private static var lockFd: Int32 = -1
 
-    /// Check if running on macOS 26+ where JXA style APIs are broken
+    /// Check if running on macOS 26+, where Pages offers scripts no paragraph styles
     private var isMacOS26Plus: Bool {
         ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26
     }
@@ -241,7 +240,8 @@ struct Docx2Pages: ParsableCommand {
         printParseStats(parseResult.stats, log: log)
 
         // Determine which pipeline to use
-        let useHTMLPipeline = isMacOS26Plus && !forceText
+        // Applying styles through Pages needs a scripting dictionary that offers them.
+        let useHTMLPipeline = isMacOS26Plus && !forceText && !offersParagraphStyles(appPath: pagesPath)
 
         var writeResult: WriteResult
         var strictFailures: [String] = []
@@ -249,10 +249,9 @@ struct Docx2Pages: ParsableCommand {
 
         if useHTMLPipeline {
             // HTML Pipeline: macOS 26+ workaround
-            // Uses HTML intermediate format to bypass broken JXA style APIs
+            // Reads the template's styles from its file and applies them through HTML and RTF
             log("")
             log("Step 2: Generating HTML (macOS 26+ mode)...")
-            log("Note: Using HTML pipeline - template styles not applied")
 
             let tempDir = FileManager.default.temporaryDirectory
             let pid = ProcessInfo.processInfo.processIdentifier
@@ -269,18 +268,25 @@ struct Docx2Pages: ParsableCommand {
             try blocksData.write(to: jsonFile)
 
             // Generate HTML from JSON
-            try runHTMLWriter(jsonPath: jsonFile, outputPath: htmlFile, verboseLog: verboseLog)
+            let templateProblem = try runHTMLWriter(
+                jsonPath: jsonFile, outputPath: htmlFile, template: templateURL, verboseLog: verboseLog)
+            if let templateProblem = templateProblem {
+                if strict {
+                    throw ValidationError("Strict mode: \(templateProblem)")
+                }
+                log("Warning: \(templateProblem). Using default styles instead.")
+            }
 
             log("")
             log("Step 3: Exporting to Pages...")
 
-            // Handle overwrite - remove existing file before export
-            if FileManager.default.fileExists(atPath: outputURL.path) && overwrite {
-                try FileManager.default.removeItem(at: outputURL)
-            }
-
-            // Export HTML to Pages format
-            try runHTMLToPages(htmlPath: htmlFile, outputPath: outputURL, verboseLog: verboseLog)
+            // Export beside the destination. A refused or failed Pages import
+            // must leave an earlier conversion intact, even with --overwrite.
+            let staged = outputParent.appendingPathComponent(".docx2pages-\(UUID().uuidString).pages")
+            defer { try? FileManager.default.removeItem(at: staged) }
+            try runHTMLToPages(
+                htmlPath: htmlFile, outputPath: staged, pagesApp: pagesPath, verboseLog: verboseLog)
+            try safeMove(from: staged, to: outputURL, overwrite: overwrite)
 
             elapsed = Date().timeIntervalSince(startTime)
 
@@ -302,7 +308,9 @@ struct Docx2Pages: ParsableCommand {
             log("  Lists:      \(writeResult.listsWritten)")
             log("  Tables:     \(writeResult.tablesWritten)")
             log("")
-            log("Note: Semantic HTML styling applied (not template styles)")
+            log(templateProblem == nil
+                ? "Note: Template fonts, sizes and colors applied"
+                : "Note: Semantic HTML styling applied (not template styles)")
 
         } else {
             // Standard JXA Pipeline: macOS 12-15 or --force-text mode
@@ -422,7 +430,25 @@ struct Docx2Pages: ParsableCommand {
         }
     }
 
+    /// Whether the scripting dictionary of the given Pages app mentions paragraph styles.
+    private func offersParagraphStyles(appPath: String) -> Bool {
+        let bundle = Bundle(path: appPath)
+        guard let name = bundle?.object(forInfoDictionaryKey: "OSAScriptingDefinition") as? String,
+              let url = bundle?.url(forResource: name, withExtension: nil),
+              let dictionary = try? String(contentsOf: url, encoding: .utf8) else {
+            return false
+        }
+        return dictionary.contains("\"paragraph style\"")
+    }
+
     private func findPagesApp() -> String? {
+        // The app's file name varies between editions, so ask by bundle identifier first.
+        for identifier in ["com.apple.Pages", "com.apple.iWork.Pages"] {
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) {
+                return url.path
+            }
+        }
+
         let possiblePaths = [
             "/Applications/Pages.app",
             "/System/Applications/Pages.app",
@@ -654,13 +680,8 @@ struct Docx2Pages: ParsableCommand {
         if fm.fileExists(atPath: destination.path) && overwrite {
             // Safe overwrite: backup existing, move new, remove backup
             // This avoids the gap where destination is deleted but move hasn't happened
-            let backupName = ".\(destination.lastPathComponent).backup"
+            let backupName = ".docx2pages-\(UUID().uuidString).backup"
             let backupURL = destination.deletingLastPathComponent().appendingPathComponent(backupName)
-
-            // Remove any stale backup
-            if fm.fileExists(atPath: backupURL.path) {
-                try fm.removeItem(at: backupURL)
-            }
 
             // Move existing to backup
             try fm.moveItem(at: destination, to: backupURL)
@@ -845,7 +866,10 @@ struct Docx2Pages: ParsableCommand {
     // MARK: - HTML Pipeline (macOS 26+ workaround)
 
     /// Run the HTML writer to convert JSON blocks to HTML
-    private func runHTMLWriter(jsonPath: URL, outputPath: URL, verboseLog: (String) -> Void) throws {
+    /// Returns a message if the template's styles could not be read and defaults were used.
+    private func runHTMLWriter(
+        jsonPath: URL, outputPath: URL, template: URL?, verboseLog: (String) -> Void
+    ) throws -> String? {
         guard let python3Path = findPython3() else {
             throw ValidationError("Python 3 not found for HTML writer")
         }
@@ -858,24 +882,37 @@ struct Docx2Pages: ParsableCommand {
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: python3Path)
-        process.arguments = [scriptPath, jsonPath.path, outputPath.path]
+        process.arguments = [scriptPath, jsonPath.path, outputPath.path] + (template.map { [$0.path] } ?? [])
 
         let errorPipe = Pipe()
         process.standardError = errorPipe
+        // Standard output is reserved for --json-summary
+        process.standardOutput = FileHandle.nullDevice
 
         let status = try runWithTimeout(process, timeout: TimeInterval(timeout), processName: "HTML writer")
 
         if status != 0 {
             let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
             let errorMessage = String(data: errorData, encoding: .utf8) ?? "Unknown error"
+            if status == 3, template != nil {
+                // Only the template styles were unreadable: write the HTML with defaults
+                _ = try runHTMLWriter(
+                    jsonPath: jsonPath, outputPath: outputPath, template: nil, verboseLog: verboseLog)
+                return errorMessage
+                    .replacingOccurrences(of: "Error: ", with: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
             throw ValidationError("HTML generation failed: \(errorMessage)")
         }
 
         verboseLog("HTML written to: \(outputPath.path)")
+        return nil
     }
 
     /// Run the HTML to Pages exporter
-    private func runHTMLToPages(htmlPath: URL, outputPath: URL, verboseLog: (String) -> Void) throws {
+    private func runHTMLToPages(
+        htmlPath: URL, outputPath: URL, pagesApp: String, verboseLog: (String) -> Void
+    ) throws {
         guard let scriptPath = findScript("html_to_pages.js") else {
             throw ValidationError("Could not find html_to_pages.js script")
         }
@@ -884,7 +921,7 @@ struct Docx2Pages: ParsableCommand {
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-l", "JavaScript", scriptPath, htmlPath.path, outputPath.path]
+        process.arguments = ["-l", "JavaScript", scriptPath, htmlPath.path, outputPath.path, pagesApp]
 
         let outputPipe = Pipe()
         let errorPipe = Pipe()
@@ -1103,7 +1140,16 @@ struct Block: Codable {
     let level: Int?
     let ordered: Bool?
     let items: [ListItem]?
-    let rows: [[String]]?
+    // A merged cell continuation is JSON null. Both writers leave that cell blank.
+    let rows: [[String?]]?
+    let merges: [TableMerge]?
+}
+
+struct TableMerge: Codable {
+    let row: Int
+    let col: Int
+    let rowspan: Int
+    let colspan: Int
 }
 
 struct ListItem: Codable {

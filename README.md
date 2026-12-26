@@ -6,7 +6,7 @@ A macOS command-line tool that converts Word documents (.docx) to Pages document
 
 ## Overview
 
-> **ℹ️ macOS 26+ Users:** This tool automatically uses an HTML-based pipeline on macOS 26+ to work around broken JXA APIs. Styled output works, but template styles are not applied—semantic HTML styling is used instead. See [macOS 26+ Compatibility](#macos-26-compatibility-issues) for details.
+> **ℹ️ macOS 26+ Users:** This tool automatically uses an HTML-based pipeline on macOS 26+ because Pages gives scripts no access to paragraph styles. Your template's fonts, sizes and colors are applied as formatting; the output does not contain the template's named styles. See [macOS 26+ Compatibility](#macos-26-compatibility-issues) for details.
 
 When you open a .docx file directly in Pages, it imports the Word styles, creating duplicates and "imported" variants that pollute your style list. This tool avoids that by:
 
@@ -43,7 +43,7 @@ The result: a clean Pages document that looks like it was created natively in Pa
 
 ## Requirements
 
-- macOS 12.0 or later (macOS 26+ has [known JXA issues](#macos-26-compatibility-issues))
+- macOS 12.0 or later (macOS 26+ uses [a different pipeline](#macos-26-compatibility-issues))
 - Pages.app installed
 - Python 3.x with `defusedxml` package (for secure DOCX parsing)
 - Swift 5.9+ toolchain (for building from source only)
@@ -257,6 +257,8 @@ For native list rendering, include these paragraph styles in your template:
                                            └─────────────────┘
 ```
 
+The HTML writer takes the fonts, sizes and colors from your template file.
+
 Note: The RTF step is required because `pages.open()` returns null on macOS 26+,
 but RTF files opened via shell `open -a Pages` are correctly tracked in `documents`.
 
@@ -395,7 +397,7 @@ TEMPLATE=/path/to/template.pages scripts/smoke_test.sh
 The smoke test:
 1. Builds the release binary
 2. Regenerates all fixtures
-3. Converts each fixture with `--strict --overwrite`
+3. Runs every fixture with `--strict --overwrite`. Ten produce documents in a full run. The empty fixture must fail with the strict zero-block diagnostic and leave no output.
 4. Reports pass/fail for each
 
 ## CI/CD Integration
@@ -421,6 +423,11 @@ The repository includes two CI workflows:
 # Parser golden tests (no Pages required, runs on any platform)
 python3 scripts/test_parser_golden.py
 
+# HTML output and template style tests
+python3 scripts/test_html_writer.py
+python3 scripts/test_template_styles.py
+node --test scripts/test_html_to_pages.js
+
 # Update golden files after intentional parser changes
 python3 scripts/test_parser_golden.py --update
 
@@ -431,6 +438,13 @@ swift build -c release
 ```
 
 ### Integration Tests (Mac with Pages)
+
+The smoke test creates a new temporary folder for each run and prints its
+location. It generates every fixture there and leaves previous runs intact.
+Set `PYTHON3` to the interpreter with `defusedxml` installed if needed.
+On macOS 26+, the exporter follows the resolved Pages application and only
+exports and closes the new document whose name matches its unique RTF.
+If that import cannot be identified, the conversion stops.
 
 Full integration tests require:
 - macOS with Pages.app installed
@@ -535,31 +549,27 @@ If the prompt doesn't appear:
 
 ### macOS 26+ Compatibility Issues
 
-On macOS 26.1 and later, Apple's JXA (JavaScript for Automation) APIs for Pages have known issues. This tool **automatically detects macOS 26+** and uses an HTML-based pipeline as a workaround.
+Pages gives scripts no way to read or apply paragraph styles: its scripting dictionary has no such class or property (checked with Pages 16.0; you can look yourself with Script Editor, File > Open Dictionary). Calls such as `doc.paragraphStyles()` therefore fail with "Can't convert types", and on macOS 26+ this tool uses an HTML-based pipeline instead: DOCX → JSON → HTML → RTF → Pages (open and export).
 
-**What happens on macOS 26+:**
-- The tool uses: DOCX → JSON → HTML → Pages (open & export)
-- Semantic HTML tags (`<h1>`, `<ul>`, `<table>`) provide styled output
-- Template styles are NOT applied (Pages interprets HTML semantics instead)
-- The `--template` argument is still required but not used in HTML mode
+If a later version of Pages offers paragraph styles in its dictionary, the tool returns to the standard pipeline on its own.
 
-**Output differences on macOS 26+:**
-- Headings, lists, and tables are styled semantically (not from your template)
-- Visual appearance is correct but may not match your template exactly
-- No style pollution occurs (HTML is converted fresh by Pages)
+**What you get on macOS 26+:**
+- The font, size, color, bold and italic of your template's Title, Subtitle, Heading, Heading 2 and so on, and Body styles. They are read directly from the template file, which Pages never opens.
+- Headings deeper than the template offers use its deepest heading style, as in the standard pipeline
+- Lists and tables with the template's body text style
+
+**What you do not get:**
+- The template's named styles, page layout, headers, footers and images. Text carries formatting only, so changing a style in Pages later does not restyle it.
+- Spacing, alignment and other paragraph settings of the template
+- Exact Display P3 colors; they come out slightly less saturated
+
+If the template's styles cannot be read, or it has no body style, the tool warns and uses default styles. With `--strict` it stops instead.
 
 **To force plain text mode (like v1.3.0 behavior):**
 
 ```bash
 docx2pages -i doc.docx -o out.pages -t template.pages --force-text
 ```
-
-**Root cause:** Apple broke several JXA APIs in macOS 26+:
-- `pages.open()` returns null instead of a document reference
-- `doc.paragraphStyles()` throws "Can't convert types"
-- `doc.bodyText.characters` throws unexpectedly
-
-**Note:** This is an Apple platform limitation. We monitor macOS releases and will restore full template style support when these APIs are fixed.
 
 ### "Could not find parse_docx.py"
 
@@ -617,6 +627,7 @@ docx2pages/
 │   ├── parse_docx.py          # DOCX parsing (Python)
 │   ├── pages_writer.js        # Pages automation (JXA)
 │   ├── html_writer.py         # JSON to HTML converter (macOS 26+ pipeline)
+│   ├── template_styles.py     # Reads fonts, sizes and colors from a .pages template
 │   ├── html_to_pages.js       # HTML to Pages exporter (macOS 26+ pipeline)
 │   ├── create_fixtures.py     # Test fixture generator
 │   ├── test_parser_golden.py  # Golden test runner

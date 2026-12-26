@@ -66,6 +66,11 @@ echo "  scripts/parse_docx.py"
 cp scripts/pages_writer.js "$DIST_DIR/scripts/"
 echo "  scripts/pages_writer.js"
 
+for script in html_writer.py template_styles.py html_to_pages.js; do
+    cp "scripts/$script" "$DIST_DIR/scripts/"
+    echo "  scripts/$script"
+done
+
 # Documentation
 cp README.md "$DIST_DIR/"
 echo "  README.md"
