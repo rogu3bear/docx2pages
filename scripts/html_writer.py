@@ -50,7 +50,9 @@ def json_to_html(json_path: str, output_path: str,
             'h2 { font-size: 18pt; }',
             'h3 { font-size: 14pt; }',
             'p { font-size: 12pt; }',
-            'table { border-collapse: collapse; }',
+            # textutil maps one CSS pixel to one typographic point. A six-inch
+            # table leaves room for cell padding on both Letter and A4 pages.
+            'table { border-collapse: collapse; width: 432px; }',
             'td, th { border: 1px solid #ccc; padding: 8px; }',
             *template_rules,
             '</style>',
