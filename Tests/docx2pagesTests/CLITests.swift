@@ -187,7 +187,9 @@ final class CLITests: XCTestCase {
 
     /// Runs a conversion with the exporter replaced by one that saves the generated
     /// document as is, so Pages is found but never opened.
-    private func convertWithoutPages(template: Data, extraArgs: [String] = [])
+    private func convertWithoutPages(
+        template: Data, extraArgs: [String] = [], refuseExport: Bool = false, fixture: String = "minimal"
+    )
         throws -> (result: (stdout: String, stderr: String, exitCode: Int32), written: String?) {
         guard FileManager.default.fileExists(atPath: binaryPath) else {
             throw XCTSkip("Binary not built yet. Run 'swift build' first.")
@@ -210,6 +212,12 @@ final class CLITests: XCTestCase {
         }
         try """
             function run(argv) {
+                if (!argv[2] || !argv[2].endsWith('.app')) {
+                    return JSON.stringify({success: false, error: 'missing Pages app path'});
+                }
+                if (\(refuseExport)) {
+                    return JSON.stringify({success: false, error: 'test refused export'});
+                }
                 const text = $.NSString.stringWithContentsOfFileEncodingError(argv[0], 4, null);
                 text.writeToFileAtomicallyEncodingError(argv[1], true, 4, null);
                 return JSON.stringify({ success: true, output: argv[1] });
@@ -220,8 +228,11 @@ final class CLITests: XCTestCase {
         let templateFile = work.appendingPathComponent("template.pages")
         try template.write(to: templateFile)
         let output = work.appendingPathComponent("out.pages")
+        if refuseExport {
+            try "original document".write(to: output, atomically: true, encoding: .utf8)
+        }
         let result = try runCLI([
-            "--input", root.appendingPathComponent("fixtures/minimal.docx").path,
+            "--input", root.appendingPathComponent("fixtures/\(fixture).docx").path,
             "--output", output.path,
             "--template", templateFile.path,
             "--scripts-dir", scripts.path,
@@ -243,6 +254,32 @@ final class CLITests: XCTestCase {
         XCTAssertEqual(result.exitCode, 0, result.stderr)
         XCTAssertTrue(result.stdout.contains("Template fonts, sizes and colors applied"))
         XCTAssertTrue(try XCTUnwrap(written).contains("font-family: 'Georgia'; font-size: 13px;"))
+    }
+
+    func testMergedCellPlaceholdersSurviveConversion() throws {
+        let (result, written) = try convertWithoutPages(
+            template: Data("test".utf8), fixture: "merged_cells")
+        XCTAssertEqual(result.exitCode, 0, result.stderr)
+        let html = try XCTUnwrap(written)
+        XCTAssertTrue(html.contains("<td>Wide Header</td>"))
+        XCTAssertTrue(html.contains("<td></td>"))
+        XCTAssertTrue(html.contains("<td>Data1</td>"))
+    }
+
+    func testStrictEmptyDocumentStopsBeforeExport() throws {
+        let (result, written) = try convertWithoutPages(
+            template: Data("test".utf8), extraArgs: ["--strict"], fixture: "empty")
+        XCTAssertEqual(result.exitCode, 1)
+        XCTAssertTrue(result.stderr.contains("Strict mode: Parser returned zero blocks from a non-trivial file"))
+        XCTAssertNil(written)
+    }
+
+    func testRefusedExportPreservesExistingOutput() throws {
+        let (result, written) = try convertWithoutPages(
+            template: Data("test".utf8), extraArgs: ["--overwrite"], refuseExport: true)
+        XCTAssertNotEqual(result.exitCode, 0)
+        XCTAssertTrue(result.stderr.contains("test refused export"), result.stderr)
+        XCTAssertEqual(written, "original document")
     }
 
     func testUnreadableTemplateFallsBackWithWarning() throws {

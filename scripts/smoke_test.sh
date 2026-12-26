@@ -8,12 +8,11 @@
 #   --quick    Skip large fixtures (large.docx) for faster testing
 #   --no-build Skip the build step (use existing binary)
 #
-set -e
+set -eo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
-FIXTURES_DIR="$PROJECT_DIR/fixtures"
-OUTPUT_DIR="/tmp/docx2pages_smoke_test"
+python="${PYTHON3:-python3}"
 
 # Parse arguments
 QUICK_MODE=false
@@ -81,7 +80,7 @@ echo ""
 
 # Check for required Python dependencies
 echo "Checking Python dependencies..."
-if ! python3 -c "import defusedxml" 2>/dev/null; then
+if ! "$python" -c "import defusedxml" 2>/dev/null; then
     echo -e "${RED}✗ defusedxml not installed${NC}"
     echo "Install with: pip3 install defusedxml"
     exit 1
@@ -113,13 +112,13 @@ echo ""
 
 # Step 2: Regenerate fixtures
 echo "Step 2: Regenerating fixtures..."
-python3 "$SCRIPT_DIR/create_fixtures.py"
+OUTPUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/docx2pages-smoke.XXXXXXXX")"
+FIXTURES_DIR="$OUTPUT_DIR/fixtures"
+"$python" "$SCRIPT_DIR/create_fixtures.py" --output-dir "$FIXTURES_DIR"
 echo ""
 
-# Step 3: Create output directory
-echo "Step 3: Preparing output directory..."
-rm -rf "$OUTPUT_DIR"
-mkdir -p "$OUTPUT_DIR"
+# Step 3: Report the private output location
+echo "Step 3: Output location"
 echo "Output: $OUTPUT_DIR"
 echo ""
 
@@ -128,6 +127,7 @@ echo "Step 4: Running conversions..."
 echo ""
 
 PASSED=0
+REJECTED=0
 FAILED=0
 SKIPPED=0
 FIXTURES=()
@@ -157,7 +157,7 @@ for docx in "$FIXTURES_DIR"/*.docx; do
         done
         if [[ "$skip" == "true" ]]; then
             echo -e "  Skipping $name.docx... ${YELLOW}SKIP${NC} (quick mode)"
-            ((SKIPPED++))
+            ((++SKIPPED))
             TIMINGS+=("0.00")
             continue
         fi
@@ -166,41 +166,36 @@ for docx in "$FIXTURES_DIR"/*.docx; do
     echo -n "  Converting $name.docx... "
 
     # Capture start time
-    start_time=$(python3 -c 'import time; print(time.time())')
+    start_time=$("$python" -c 'import time; print(time.time())')
 
-    # Run conversion with --strict --overwrite
-    if "$BINARY" \
-        -i "$docx" \
-        -o "$output" \
-        -t "$TEMPLATE" \
-        --strict \
-        --overwrite \
-        2>&1 | tail -1; then
+    # Keep the real exit code and error for every fixture.
+    log="$OUTPUT_DIR/$name.log"
+    status=0
+    "$BINARY" -i "$docx" -o "$output" -t "$TEMPLATE" --strict --overwrite \
+        >"$log" 2>&1 || status=$?
 
-        # Capture end time
-        end_time=$(python3 -c 'import time; print(time.time())')
-        elapsed=$(python3 -c "print(f'{$end_time - $start_time:.2f}')")
-        TIMINGS+=("$elapsed")
-        TOTAL_TIME=$(python3 -c "print(f'{$TOTAL_TIME + $end_time - $start_time:.2f}')")
+    end_time=$("$python" -c 'import time; print(time.time())')
+    elapsed=$("$python" -c "print(f'{$end_time - $start_time:.2f}')")
+    TIMINGS+=("$elapsed")
+    TOTAL_TIME=$("$python" -c "print(f'{$TOTAL_TIME + $end_time - $start_time:.2f}')")
 
-        # Check output exists
-        if [[ -e "$output" ]]; then
-            echo -e "${GREEN}✓ PASS${NC} ${CYAN}(${elapsed}s)${NC}"
-            ((PASSED++))
-        else
-            echo -e "${RED}✗ FAIL (no output)${NC}"
-            ((FAILED++))
+    if [[ "$name" == empty ]]; then
+        # This deliberately empty DOCX has a full ZIP container. Strict mode
+        # must refuse it before Pages opens and leave no output behind.
+        if [[ $status -eq 1 && ! -e "$output" ]] &&
+            grep -Eq '^Error: Strict mode: Parser returned zero blocks from a non-trivial file \([0-9]+ bytes\)$' "$log"; then
+            echo -e "${GREEN}✓ Strict rejection verified${NC}"
+            ((++REJECTED))
+            continue
         fi
-    else
-        # Capture end time for failed runs too
-        end_time=$(python3 -c 'import time; print(time.time())')
-        elapsed=$(python3 -c "print(f'{$end_time - $start_time:.2f}')")
-        TIMINGS+=("$elapsed")
-        TOTAL_TIME=$(python3 -c "print(f'{$TOTAL_TIME + $end_time - $start_time:.2f}')")
-
-        echo -e "${RED}✗ FAIL (error)${NC} ${CYAN}(${elapsed}s)${NC}"
-        ((FAILED++))
+    elif [[ $status -eq 0 && -s "$output" ]]; then
+        echo -e "${GREEN}✓ PASS${NC} ${CYAN}(${elapsed}s)${NC}"
+        ((++PASSED))
+        continue
     fi
+    echo -e "${RED}✗ FAIL (exit $status)${NC} ${CYAN}(${elapsed}s)${NC}"
+    tail -12 "$log"
+    ((++FAILED))
 done
 
 echo ""
@@ -208,7 +203,12 @@ echo "=========================================="
 echo "Results"
 echo "=========================================="
 echo ""
+if [[ ${#FIXTURES[@]} -ne 11 ]]; then
+    echo "Expected all 11 DOCX fixtures" >&2
+    exit 1
+fi
 echo "Total fixtures: ${#FIXTURES[@]}"
+echo "Strict rejections verified: $REJECTED"
 echo -e "Passed:  ${GREEN}$PASSED${NC}"
 echo -e "Failed:  ${RED}$FAILED${NC}"
 if [[ $SKIPPED -gt 0 ]]; then

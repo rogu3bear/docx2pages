@@ -8,13 +8,11 @@ struct Docx2Pages: ParsableCommand {
 
     static let configuration = CommandConfiguration(
         commandName: "docx2pages",
-        abstract: "Convert DOCX files to Pages documents using a template's native styles.",
+        abstract: "Convert DOCX files to Pages documents using a template.",
         discussion: """
-            This tool parses a DOCX file to extract document structure (headings, paragraphs,
-            lists, tables) and creates a new Pages document from a template, applying the
-            template's paragraph styles to preserve visual consistency.
-
-            The output document uses only the template's styles - no Word style pollution.
+            Convert headings, paragraphs, lists and tables. On macOS 26 and later,
+            the HTML pipeline applies supported template fonts, sizes and colors.
+            It cannot attach named paragraph styles or reproduce page layout.
             """,
         version: version
     )
@@ -282,13 +280,13 @@ struct Docx2Pages: ParsableCommand {
             log("")
             log("Step 3: Exporting to Pages...")
 
-            // Handle overwrite - remove existing file before export
-            if FileManager.default.fileExists(atPath: outputURL.path) && overwrite {
-                try FileManager.default.removeItem(at: outputURL)
-            }
-
-            // Export HTML to Pages format
-            try runHTMLToPages(htmlPath: htmlFile, outputPath: outputURL, verboseLog: verboseLog)
+            // Export beside the destination. A refused or failed Pages import
+            // must leave an earlier conversion intact, even with --overwrite.
+            let staged = outputParent.appendingPathComponent(".docx2pages-\(UUID().uuidString).pages")
+            defer { try? FileManager.default.removeItem(at: staged) }
+            try runHTMLToPages(
+                htmlPath: htmlFile, outputPath: staged, pagesApp: pagesPath, verboseLog: verboseLog)
+            try safeMove(from: staged, to: outputURL, overwrite: overwrite)
 
             elapsed = Date().timeIntervalSince(startTime)
 
@@ -682,13 +680,8 @@ struct Docx2Pages: ParsableCommand {
         if fm.fileExists(atPath: destination.path) && overwrite {
             // Safe overwrite: backup existing, move new, remove backup
             // This avoids the gap where destination is deleted but move hasn't happened
-            let backupName = ".\(destination.lastPathComponent).backup"
+            let backupName = ".docx2pages-\(UUID().uuidString).backup"
             let backupURL = destination.deletingLastPathComponent().appendingPathComponent(backupName)
-
-            // Remove any stale backup
-            if fm.fileExists(atPath: backupURL.path) {
-                try fm.removeItem(at: backupURL)
-            }
 
             // Move existing to backup
             try fm.moveItem(at: destination, to: backupURL)
@@ -917,7 +910,9 @@ struct Docx2Pages: ParsableCommand {
     }
 
     /// Run the HTML to Pages exporter
-    private func runHTMLToPages(htmlPath: URL, outputPath: URL, verboseLog: (String) -> Void) throws {
+    private func runHTMLToPages(
+        htmlPath: URL, outputPath: URL, pagesApp: String, verboseLog: (String) -> Void
+    ) throws {
         guard let scriptPath = findScript("html_to_pages.js") else {
             throw ValidationError("Could not find html_to_pages.js script")
         }
@@ -926,7 +921,7 @@ struct Docx2Pages: ParsableCommand {
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-l", "JavaScript", scriptPath, htmlPath.path, outputPath.path]
+        process.arguments = ["-l", "JavaScript", scriptPath, htmlPath.path, outputPath.path, pagesApp]
 
         let outputPipe = Pipe()
         let errorPipe = Pipe()
@@ -1145,7 +1140,16 @@ struct Block: Codable {
     let level: Int?
     let ordered: Bool?
     let items: [ListItem]?
-    let rows: [[String]]?
+    // A merged cell continuation is JSON null. Both writers leave that cell blank.
+    let rows: [[String?]]?
+    let merges: [TableMerge]?
+}
+
+struct TableMerge: Codable {
+    let row: Int
+    let col: Int
+    let rowspan: Int
+    let colspan: Int
 }
 
 struct ListItem: Codable {

@@ -3,6 +3,7 @@
 Create test DOCX fixtures for docx2pages testing.
 """
 
+import argparse
 import os
 import zipfile
 from pathlib import Path
@@ -764,4 +765,7 @@ def main():
     print("Done! Created 11 test fixtures.")
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output-dir', type=Path, default=FIXTURES_DIR)
+    FIXTURES_DIR = parser.parse_args().output_dir
     main()

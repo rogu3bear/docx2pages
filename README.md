@@ -397,7 +397,7 @@ TEMPLATE=/path/to/template.pages scripts/smoke_test.sh
 The smoke test:
 1. Builds the release binary
 2. Regenerates all fixtures
-3. Converts each fixture with `--strict --overwrite`
+3. Runs every fixture with `--strict --overwrite`. Ten produce documents in a full run. The empty fixture must fail with the strict zero-block diagnostic and leave no output.
 4. Reports pass/fail for each
 
 ## CI/CD Integration
@@ -426,6 +426,7 @@ python3 scripts/test_parser_golden.py
 # HTML output and template style tests
 python3 scripts/test_html_writer.py
 python3 scripts/test_template_styles.py
+node --test scripts/test_html_to_pages.js
 
 # Update golden files after intentional parser changes
 python3 scripts/test_parser_golden.py --update
@@ -437,6 +438,13 @@ swift build -c release
 ```
 
 ### Integration Tests (Mac with Pages)
+
+The smoke test creates a new temporary folder for each run and prints its
+location. It generates every fixture there and leaves previous runs intact.
+Set `PYTHON3` to the interpreter with `defusedxml` installed if needed.
+On macOS 26+, the exporter follows the resolved Pages application and only
+exports and closes the new document whose name matches its unique RTF.
+If that import cannot be identified, the conversion stops.
 
 Full integration tests require:
 - macOS with Pages.app installed

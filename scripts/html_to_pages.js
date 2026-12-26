@@ -1,99 +1,55 @@
 #!/usr/bin/env osascript -l JavaScript
 /**
- * HTML to Pages Exporter
- * Opens HTML in Pages and exports to .pages format.
- * Used as macOS 26+ workaround where JXA style APIs are broken.
- *
- * On macOS 26+, pages.open() returns null for direct file opens.
- * Workaround: Convert HTML to RTF (textutil), open RTF in Pages.
- *
- * Usage: osascript html_to_pages.js <input.html> <output.pages>
+ * Export HTML via an RTF import on macOS 26+, where Pages.open() can return null.
+ * Usage: osascript -l JavaScript html_to_pages.js input.html output.pages [Pages.app]
  */
+function quoted(value) {
+    return "'" + value.replace(/'/g, "'\\''") + "'";
+}
+
+// Document indexes change when windows gain focus. Only use an ID that
+// appeared after open and has the exact name of this invocation's RTF.
+function importedDocument(documents, previous, stem) {
+    const found = [];
+    for (const id of documents.id()) {
+        if (previous.indexOf(id) !== -1) continue;
+        const doc = documents.byId(id);
+        const name = doc.name();
+        if (name === stem || name === stem + '.rtf') found.push(doc);
+    }
+    if (found.length > 1) throw Error('Ambiguous Pages import');
+    return found[0];
+}
 
 function run(argv) {
     if (argv.length < 2) {
-        return JSON.stringify({
-            success: false,
-            error: "Usage: html_to_pages.js <input.html> <output.pages>"
-        });
+        return JSON.stringify({success: false, error: 'Expected input.html and output.pages'});
     }
-
-    const htmlPath = argv[0];
-    const pagesPath = argv[1];
-
-    // Generate temp RTF path
-    const pid = $.NSProcessInfo.processInfo.processIdentifier;
-    const rtfPath = `/tmp/docx2pages_temp_${pid}.rtf`;
-
+    ObjC.import('Foundation');
+    const pagesApp = argv[2] || 'Pages';
     const app = Application.currentApplication();
     app.includeStandardAdditions = true;
-
+    const stem = 'docx2pages-' + ObjC.unwrap($.NSUUID.UUID.UUIDString);
+    const rtf = ObjC.unwrap($.NSTemporaryDirectory()) + stem + '.rtf';
     try {
-        // Step 1: Convert HTML to RTF using textutil
-        // This is needed because pages.open() is broken on macOS 26+
-        // but RTF files open correctly via shell 'open' command
-        try {
-            app.doShellScript(`textutil -convert rtf "${htmlPath}" -output "${rtfPath}"`);
-        } catch (e) {
-            return JSON.stringify({
-                success: false,
-                error: "Failed to convert HTML to RTF: " + String(e)
-            });
-        }
-
-        const pages = Application('Pages');
+        app.doShellScript('/usr/bin/textutil -convert rtf ' + quoted(argv[0]) + ' -output ' + quoted(rtf));
+        const pages = Application(pagesApp);
         pages.activate();
-
-        // Get initial document count
-        const initialCount = pages.documents.length;
-
-        // Step 2: Open RTF in Pages using shell command
-        // JXA pages.open() returns null on macOS 26+, but this works
-        app.doShellScript(`open -a Pages "${rtfPath}"`);
-
-        // Wait for document to open
-        let attempts = 0;
-        while (pages.documents.length <= initialCount && attempts < 50) {
+        const previous = pages.documents.id();
+        app.doShellScript('/usr/bin/open -a ' + quoted(pagesApp) + ' ' + quoted(rtf));
+        for (let attempt = 0; attempt < 50; attempt++) {
+            const doc = importedDocument(pages.documents, previous, stem);
+            if (doc) {
+                doc.export({to: Path(argv[1]), as: 'Pages 09'});
+                doc.close({saving: 'no'});
+                return JSON.stringify({success: true, output: argv[1]});
+            }
             delay(0.1);
-            attempts++;
         }
-
-        if (pages.documents.length <= initialCount) {
-            // Clean up temp file
-            try { app.doShellScript(`rm -f "${rtfPath}"`); } catch(e) {}
-            return JSON.stringify({
-                success: false,
-                error: "Timeout waiting for Pages to open RTF file"
-            });
-        }
-
-        // Brief delay for full document load
-        delay(0.5);
-
-        // Step 3: Export as Pages format
-        const doc = pages.documents[0];
-        doc.export({
-            to: Path(pagesPath),
-            as: "Pages 09"
-        });
-
-        // Step 4: Close without saving (we already exported)
-        doc.close({ saving: "no" });
-
-        // Clean up temp RTF file
-        try { app.doShellScript(`rm -f "${rtfPath}"`); } catch(e) {}
-
-        return JSON.stringify({
-            success: true,
-            output: pagesPath
-        });
-
-    } catch (e) {
-        // Clean up temp file on error
-        try { app.doShellScript(`rm -f "${rtfPath}"`); } catch(err) {}
-        return JSON.stringify({
-            success: false,
-            error: String(e)
-        });
+        throw Error('Could not identify the imported RTF in Pages');
+    } catch (error) {
+        return JSON.stringify({success: false, error: String(error)});
+    } finally {
+        try { app.doShellScript('/bin/rm -f ' + quoted(rtf)); } catch (_) {}
     }
 }
